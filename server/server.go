@@ -966,6 +966,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/activity/history", s.activityHistory)
 	mux.HandleFunc("GET /api/exploration/main-sessions", s.mainSessions)
 	mux.HandleFunc("POST /api/exploration/main-session/new", s.newMainSession)
+	mux.HandleFunc("DELETE /api/exploration/main-sessions/{seq}", s.deleteMainSession)
+	mux.HandleFunc("POST /api/exploration/main-sessions/{seq}/rollback", s.rollbackMainSession)
 	mux.HandleFunc("GET /api/exploration/activity/stream", s.streamActivity)
 	mux.HandleFunc("GET /api/exploration/activity/{seq}", s.activityDetail)
 	mux.HandleFunc("GET /api/exploration/tokens", s.tokenStats)
@@ -4320,6 +4322,8 @@ func (s *Server) newMainSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
+	s.chatMu.Lock()
+	defer s.chatMu.Unlock()
 	if s.engine.IsDeleting(t.ID) {
 		writeErr(w, 409, "任务正在删除，无法新建会话")
 		return
@@ -4377,17 +4381,19 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()
 
-	// The turn belongs to whichever main-agent segment the user is chatting in (any
-	// segment is interactive, like the top-level chat conversations). Stamp every
-	// mainagent row with it so this turn's transcript + activity land in that segment.
-	// Missing seg (older clients) falls back to the newest segment.
-	mainSeg := 0
-	if req.Seg != nil && *req.Seg >= 0 {
-		mainSeg = *req.Seg
-	} else {
-		mainSeg, _ = t.Store.CurrentMainSeg()
+	session, err := t.Store.MainSession(req.Seg)
+	if err != nil {
+		s.finishTaskChat(t.ID, cancel)
+		writeMainSessionError(w, err)
+		return
 	}
-	segPtr := &mainSeg
+	offset, err := mainTranscriptSize(s.m.dir, agent.MainSessionID(t.ExpID, session))
+	if err != nil {
+		s.finishTaskChat(t.ID, cancel)
+		writeErr(w, 500, err.Error())
+		return
+	}
+	segPtr := &session.Seq
 
 	// Persist + broadcast the human turn so the 主 Agent 编排会话 survives page
 	// reloads and updates live: the conversation lives in the activity stream as
@@ -4396,7 +4402,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// renders attachment cards.
 	humanTurn := userActivityWithAttachments("mainagent", req.Message, req.Attachments)
 	humanTurn.MainSeg = segPtr
-	s.engine.emitActivity(t, humanTurn)
+	humanTurn.Metadata, _ = json.Marshal(mainTurnCheckpoint{Offset: &offset})
+	if s.engine.emitActivity(t, humanTurn).ID == 0 {
+		s.finishTaskChat(t.ID, cancel)
+		writeErr(w, 500, "无法保存主 Agent 消息")
+		return
+	}
 	var ma *agent.MainAgent
 	if s.taskRuntimeAvailable(t, "mainagent") {
 		ma = s.agentsForTask(t).main
@@ -4425,7 +4436,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			_, err := ma.Chat(ctx, maTaskID, session, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})

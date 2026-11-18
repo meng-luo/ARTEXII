@@ -338,17 +338,16 @@ CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     WHERE kind='result';
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
 
--- main_sessions records the resettable main-agent conversation segments of a task.
--- Segment 0 (the original session) is implicit and never stored; this table holds
--- only the extra segments created by "新建会话" (seq >= 1). The current segment is
--- MAX(seq) or 0. Each segment gets its own transcript file + activity slice; the
--- task's exploration graph/assets/goal are shared and never reset.
+-- Segment 0 is implicit until edited. Deleted IDs are retained so that stale
+-- clients cannot send a message to a different session that reused the same ID.
 CREATE TABLE IF NOT EXISTS main_sessions (
     exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
     seq            INTEGER NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (exploration_id, seq)
 );
+ALTER TABLE main_sessions ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE main_sessions ADD COLUMN IF NOT EXISTS context_revision BIGINT NOT NULL DEFAULT 0;
 
 -- =====================================================================
 -- C. LLM profiles

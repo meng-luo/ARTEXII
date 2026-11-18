@@ -142,6 +142,22 @@ func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 	if _, err := d.UpdateTask(task.ID, TaskPatch{Remark: &remark}); err != nil {
 		t.Fatal(err)
 	}
+	mainStore := d.Exploration(task.ExplorationID)
+	session, err := mainStore.NewMainSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := mainStore.AppendActivity(Activity{Worker: "mainagent", Kind: "user", MainSeg: &session.Seq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := func(MainSession, MainTurn) error { return nil }
+	if _, err := mainStore.EditMainSession(t.Context(), session.Seq, false, turn, "", stage); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mainStore.EditMainSession(t.Context(), 0, true, 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
 	var companyID, llmProfileID int64
 	if err := d.QueryRow(`INSERT INTO companies(name,nkey) VALUES($1,$2) RETURNING id`,
 		fmt.Sprintf("archive-company-%d", task.ID), fmt.Sprintf("archive-company-%d", task.ID)).Scan(&companyID); err != nil {
@@ -281,6 +297,10 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	mainSessions, err := mainStore.ListMainSessions()
+	if err != nil || len(mainSessions) != 1 || mainSessions[0].Seq != session.Seq || mainSessions[0].ContextRevision != 1 {
+		t.Fatalf("restored main sessions = %+v, %v", mainSessions, err)
 	}
 	restoredIntel, err := d.GetIntelligence(t.Context(), intel.ID)
 	if err != nil || restoredIntel.Content != "archive-fixture" || restoredIntel.Credentials == nil || len(restoredIntel.Credentials.Accounts) != 1 || len(restoredIntel.Credentials.Traffic) != 1 {

@@ -19,6 +19,7 @@ import {
   ShieldAlertIcon,
   SquareIcon,
   Trash2Icon,
+  Undo2Icon,
   UserIcon,
   WifiOffIcon,
   XIcon,
@@ -60,6 +61,7 @@ import type {
   ChatAttachment,
   IntentAsset,
   InterceptApprovalRow,
+  MainSessionSummary,
   Session,
   SessionStatus,
   SessionTokenUsage,
@@ -548,11 +550,14 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
   }, [taskId, focusSession]);
   const retainedSession = locatedSession?.taskId === taskId ? locatedSession.session : undefined;
   const activeId = focusSession?.id ?? selectedSessionId;
-  // Main-agent conversation segments (newest-first); currentSeg is the writable one.
-  const [mainSegs, setMainSegs] = React.useState<{ seq: number; created_at: string }[]>([{ seq: 0, created_at: "" }]);
+  const [mainSegs, setMainSegs] = React.useState<MainSessionSummary[]>([{ seq: 0, created_at: "" }]);
   const [currentSeg, setCurrentSeg] = React.useState(0);
   const [creatingMain, setCreatingMain] = React.useState(false);
   const [confirmNewMain, setConfirmNewMain] = React.useState(false);
+  const [mainEdit, setMainEdit] = React.useState<{ seq: number; turn?: number }>();
+  const [editingMain, setEditingMain] = React.useState(false);
+  const [sideRevision, setSideRevision] = React.useState(0);
+  const mainRemoved = React.useRef(new Map<string, { from: number; to: number }[]>());
   // 手机端（<lg）会话列表默认折叠：屏幕高度本就紧张，列表若固定占掉 10~15rem，
   // 下方的会话记录会被挤到只剩标题与输入框。折叠后记录区拿到几乎全部高度，
   // 点标题栏可展开选会话，选完自动收起。桌面端不受影响（lg 起始终展开）。
@@ -600,7 +605,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
 
   // Start a fresh main-agent session: only the segment counter advances — the task's
   // graph/assets/goal are untouched, so the agent continues over the same task with a
-  // clean context. The old segment stays as read-only history you can switch back to.
+  // clean context. The old session remains available.
   async function createMainSession() {
     if (creatingMain) return;
     setCreatingMain(true);
@@ -698,7 +703,13 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
 
   // ── store helpers ──────────────────────────────────────────────────────────────
   const patchStore = React.useCallback((key: string, fn: (s: SessionState) => SessionState) => {
-    setStore((prev) => ({ ...prev, [key]: fn(prev[key] ?? emptyState()) }));
+    setStore((prev) => {
+      const next = fn(prev[key] ?? emptyState());
+      const removed = mainRemoved.current.get(key);
+      if (!removed) return { ...prev, [key]: next };
+      const items = next.items.filter((a) => !removed.some(({ from, to }) => a.seq >= from && a.seq <= to));
+      return { ...prev, [key]: { ...next, items, earliestSeq: items[0]?.seq ?? 0 } };
+    });
   }, []);
 
   // Load a session's LATEST page (before=0) on first open. Keyed + request-token
@@ -935,6 +946,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
     snapshotRef.current = 0;
     llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
+    mainRemoved.current.clear();
     // Reserve the initial main key so the active-session effect (which fires for main on
     // mount) won't double-load it and pre-empt the SSE opened here.
     loadingKeysRef.current = new Set([mainSessionKey(0)]);
@@ -942,10 +954,17 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
 
     // MOCK demo: no SSE backend — pull one activity snapshot and bucket by session.
     if (MOCK) {
-      api
-        .activity(taskId)
-        .then((r) => {
+      Promise.all([api.activity(taskId), api.mainSessions(taskId)])
+        .then(([r, ms]) => {
           if (!alive) return;
+          setMainSegs(ms.sessions);
+          setCurrentSeg(ms.current);
+          if (
+            !hasRequestedSession.current ||
+            (requestedSession.startsWith("main:") && !ms.sessions.some((m) => m.seq === Number(requestedSession.slice(5))))
+          ) {
+            setActiveId(mainSessionId(ms.current));
+          }
           const buckets: SessionStore = {};
           for (const a of r.items) {
             const k = sessionKeyOf(a);
@@ -960,7 +979,9 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
             st.earliestSeq = st.items.length ? st.items[0].seq : 0;
             st.lastTs = st.items.length ? st.items[st.items.length - 1].ts : "";
           }
-          buckets[mainSessionKey(0)] ??= { ...emptyState(), loaded: true };
+          for (const session of ms.sessions) {
+            buckets[mainSessionKey(session.seq)] ??= { ...emptyState(), loaded: true };
+          }
           buckets.system ??= { ...emptyState(), loaded: true };
           setStore(buckets);
         })
@@ -988,6 +1009,10 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
         const segs = ms.sessions.length ? ms.sessions : [{ seq: 0, created_at: "" }];
         setMainSegs(segs);
         setCurrentSeg(ms.current);
+        if (requestedSession.startsWith("main:") && !segs.some((m) => m.seq === Number(requestedSession.slice(5)))) {
+          setLinkedSession(undefined);
+          setActiveId(mainSessionId(ms.current));
+        }
         bootKey = mainSessionKey(ms.current);
         if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
         loadingKeysRef.current.add(bootKey);
@@ -1044,6 +1069,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
               });
           }
           const k = sessionKeyOf(a);
+          if (mainRemoved.current.get(k)?.some(({ from, to }) => a.seq >= from && a.seq <= to)) return;
           setStore((prev) => {
             const cur = prev[k] ?? emptyState();
             const activeK = activeKeyRef.current;
@@ -1091,7 +1117,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore, liveUI]);
+  }, [taskId, patchStore, liveUI, requestedSession]);
 
   React.useEffect(() => {
     let active = true;
@@ -1316,6 +1342,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
       : active.role === "worker" && !active.inherited && active.intent_id
         ? `/api/tasks/${taskId}/intents/${active.intent_id}`
         : null,
+    sideRevision,
   );
   const isMain = active.role === "mainagent";
   const isPlanner = active.role === "planner";
@@ -1331,6 +1358,44 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
   const activeSettled =
     !!activeLast && (activeLast.kind === "result" || (activeLast.kind === "text" && activeLast.is_error));
   const mainBusy = isMain && (sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
+  const mainSeg = active.seg ?? 0;
+  const mainSummary = isMain ? mainSegs.find((entry) => entry.seq === mainSeg) : undefined;
+  const mainTurn = Math.max(mainSummary?.last_turn ?? 0, activeItems.findLast((a) => a.kind === "user")?.seq ?? 0);
+  const canEditMain = !!mainSummary && !sending && mainChatRunning === false && !editingMain && !creatingMain;
+
+  async function editMainSession(edit: NonNullable<typeof mainEdit>) {
+    if (!canEditMain) return;
+    setEditingMain(true);
+    const key = mainSessionKey(edit.seq);
+    try {
+      const result = edit.turn
+        ? await api.rollbackMainSession(taskId, edit.seq, edit.turn)
+        : await api.deleteMainSession(taskId, edit.seq);
+      const current = result.sessions[0].seq;
+      setMainSegs(result.sessions);
+      setCurrentSeg(current);
+      setSideRevision((old) => old + 1);
+      if (!edit.turn) {
+        mainRemoved.current.set(key, [{ from: 0, to: Infinity }]);
+        approvalFocus.close();
+        setLocatedSession(undefined);
+        setLinkedSession((old) => (old?.id === mainSessionId(edit.seq) ? undefined : old));
+        setActiveId(mainSessionId(current));
+        setInput("");
+        setAttachments([]);
+      } else {
+        const range = { from: result.removed_from ?? edit.turn, to: result.removed_to ?? edit.turn };
+        mainRemoved.current.set(key, [...(mainRemoved.current.get(key) ?? []), range]);
+      }
+      patchStore(key, (old) => ({ ...old, unread: 0 }));
+      if (edit.turn) loadSession(key);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setEditingMain(false);
+      setMainEdit(undefined);
+    }
+  }
   // 折叠态（手机端）标题栏要替代整张列表：显示当前会话名 + 其它会话的未读合计，
   // 否则收起后既不知道自己在看哪个会话，也看不到别处有新消息。
   const activeDisplayTitle = (active.role === "worker" ? sessionMeta.get(active.id)?.title : "") || active.title;
@@ -1546,7 +1611,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
     const text = input.trim();
     const atts = attachments;
     if (side.handleCommand(text, () => setInput(""))) return;
-    if ((!text && atts.length === 0) || sending || mainBusy) return;
+    if ((!text && atts.length === 0) || sending || mainBusy || editingMain || !mainSummary) return;
     // No optimistic echo: the backend persists+broadcasts the human turn before it
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
@@ -1812,6 +1877,42 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
                 );
               })()}
               <SideQuestionButton side={side} />
+              {mainSummary && (
+                <>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="inline-flex">
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={ui("chatUI.rollbackMain")}
+                          disabled={!canEditMain || !mainTurn}
+                          onClick={() => setMainEdit({ seq: mainSeg, turn: mainTurn })}
+                        >
+                          <Undo2Icon />
+                        </Button>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>{ui("chatUI.rollbackMain")}</TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="inline-flex">
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={ui("chatUI.deleteMain")}
+                          disabled={!canEditMain}
+                          onClick={() => setMainEdit({ seq: mainSeg })}
+                        >
+                          <Trash2Icon />
+                        </Button>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>{ui("chatUI.deleteMain")}</TooltipContent>
+                  </Tooltip>
+                </>
+              )}
               {activeResolution && (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -2053,7 +2154,7 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
                         size="icon-xs"
                         variant="default"
                         onClick={send}
-                        disabled={(!input.trim() && attachments.length === 0) || sending}
+                        disabled={(!input.trim() && attachments.length === 0) || sending || editingMain || !mainSummary}
                         title={ui("screen.008814832cf702")}
                         aria-label={ui("screen.008814832cf702")}
                       >
@@ -2252,6 +2353,33 @@ export function SessionsTab({ taskId, requestedSession = "" }: { taskId: string;
               >
                 {controllingIntent ? <Loader2Icon className="animate-spin" /> : <Trash2Icon />}
                 {deleteMode === "hard" ? ui("screen.7aa6d0ef5feb74") : ui("screen.a3ea3c17b401bd")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+
+        <AlertDialog open={!!mainEdit} onOpenChange={(open) => !open && !editingMain && setMainEdit(undefined)}>
+          <AlertDialogContent className="max-w-[min(32rem,calc(100vw-2rem))]">
+            <AlertDialogHeader>
+              <AlertDialogTitle>{ui(mainEdit?.turn ? "chatUI.rollbackMain" : "chatUI.deleteMain")}</AlertDialogTitle>
+              <AlertDialogDescription className="break-words whitespace-normal">
+                {mainEdit?.turn
+                  ? ui("chatUI.rollbackMainConfirm")
+                  : ui("chatUI.deleteMainConfirm", { session: mainSessionTitle(mainEdit?.seq ?? 0, ui) })}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={editingMain}>{ui("common.cancel")}</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                disabled={!canEditMain}
+                onClick={(event) => {
+                  event.preventDefault();
+                  if (mainEdit) void editMainSession(mainEdit);
+                }}
+              >
+                {editingMain && <Loader2Icon className="animate-spin" />}
+                {ui(mainEdit?.turn ? "chatUI.rollbackMain" : "chatUI.deleteMain")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

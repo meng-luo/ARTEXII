@@ -656,6 +656,18 @@ export interface FindingAssetTree {
 export const FINDING_UNASSIGNED_ASSET = "__none__";
 
 // ---- Activity / sessions ----
+export interface MainSessionSummary {
+  seq: number;
+  created_at: string;
+  last_turn?: number;
+}
+
+export interface MainSessionChange {
+  sessions: MainSessionSummary[];
+  removed_from?: number;
+  removed_to?: number;
+}
+
 export type ActivityKind =
   | "tool_use"
   | "tool_result"

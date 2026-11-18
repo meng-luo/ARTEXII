@@ -212,6 +212,36 @@ const mockIntents = structuredClone(D.intents);
 const mockCompanies = structuredClone(D.companies);
 const mockAssets = structuredClone(D.assets);
 const mockActivity = structuredClone(D.activity);
+const mockMainSessions = new Map<
+  string,
+  { next: number; sessions: { seq: number; created_at: string }[]; items: Activity[] }
+>();
+
+function taskMainSessions(task: string) {
+  let state = mockMainSessions.get(task);
+  if (!state) {
+    state = {
+      next: 1,
+      sessions: [{ seq: 0, created_at: "" }],
+      items: structuredClone(D.activity.filter((item) => item.worker === "mainagent")),
+    };
+    mockMainSessions.set(task, state);
+  }
+  return state;
+}
+
+function mainSessionSummaries(state: ReturnType<typeof taskMainSessions>) {
+  return state.sessions.map((session) => ({
+    ...session,
+    last_turn: state.items.findLast((item) => (item.main_seg ?? 0) === session.seq && item.kind === "user")?.seq,
+  }));
+}
+
+function addMockMainSession(state: ReturnType<typeof taskMainSessions>) {
+  const session = { seq: state.next++, created_at: new Date().toISOString() };
+  state.sessions.unshift(session);
+  return session;
+}
 type MockTaskArchiveSnapshot = {
   task: Task;
   numericTaskID: number;
@@ -2438,14 +2468,50 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     return { items, total: matched.length, page, size, edges, refs, assets };
   }
+  if (seg[0] === "exploration" && seg[1] === "main-sessions") {
+    const state = taskMainSessions(q.get("task") ?? mockActiveTask);
+    if (m === "GET" && seg.length === 2) {
+      return { sessions: mainSessionSummaries(state), current: state.sessions[0].seq };
+    }
+    const seq = Number(seg[2]);
+    const session = mainSessionSummaries(state).find((item) => item.seq === seq);
+    if (!session) throw new Error("主 Agent 会话不存在或已删除");
+    const rollback = m === "POST" && seg[3] === "rollback";
+    if (rollback && (!session.last_turn || session.last_turn !== Number(b.turn))) {
+      throw new Error("最新一轮已变化，请刷新后重试");
+    }
+    const from = rollback ? (session.last_turn ?? 0) : 0;
+    let to = 0;
+    state.items = state.items.filter((item) => {
+      if ((item.main_seg ?? 0) !== seq || item.seq < from) return true;
+      to = Math.max(to, item.seq);
+      return false;
+    });
+    if (!rollback) {
+      state.sessions = state.sessions.filter((item) => item.seq !== seq);
+      if (state.sessions.length === 0) addMockMainSession(state);
+    }
+    return { sessions: mainSessionSummaries(state), removed_from: from, removed_to: to };
+  }
+  if (path === "/exploration/main-session/new" && m === "POST") {
+    const session = addMockMainSession(taskMainSessions(q.get("task") ?? mockActiveTask));
+    return { ...session, current: session.seq };
+  }
   if (path === "/exploration/activity" && seg.length === 2) {
+    const state = taskMainSessions(q.get("task") ?? mockActiveTask);
     const since = Number(q.get("since") ?? 0);
     const limit = Math.max(1, Number(q.get("limit") ?? 300));
-    const items = mockActivity.filter((item) => item.seq > since).slice(0, limit);
+    const items = [...mockActivity.filter((item) => item.worker !== "mainagent"), ...state.items]
+      .filter((item) => item.seq > since)
+      .sort((a, b) => a.seq - b.seq)
+      .slice(0, limit);
     return { items, cursor: items.length ? items[items.length - 1].seq : since };
   }
   if (seg[0] === "exploration" && seg[1] === "activity" && seg.length === 3) {
-    const a = mockActivity.find((x) => x.seq === Number(seg[2]));
+    const state = taskMainSessions(q.get("task") ?? mockActiveTask);
+    const a =
+      state.items.find((x) => x.seq === Number(seg[2])) ??
+      mockActivity.find((x) => x.worker !== "mainagent" && x.seq === Number(seg[2]));
     return { detail: a?.detail ?? a?.summary ?? "" };
   }
   if (path === "/tokens/daily") return D.dailyTokens;

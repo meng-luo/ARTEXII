@@ -68,6 +68,8 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  MainSessionChange,
+  MainSessionSummary,
   MCPServer,
   MCPTool,
   MissingSkill,
@@ -1063,14 +1065,18 @@ export const api = {
   },
 
   // Main-agent conversation segments of a task. Each segment is a resettable session
-  // (clean transcript/context) over the same task; `current` is the writable one.
+  // (clean transcript/context) over the same task; `current` is the default.
   mainSessions: (task: string) =>
-    get<{ sessions: { seq: number; created_at: string }[]; current: number }>(
+    get<{ sessions: MainSessionSummary[]; current: number }>(
       `/exploration/main-sessions${tq(task)}`,
     ).then((r) => ({ sessions: arr(r.sessions), current: r.current ?? 0 })),
   // Start a fresh main-agent session segment (does not touch the task's graph/assets/goal).
   newMainSession: (task: string) =>
     post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
+  deleteMainSession: (task: string, seq: number) =>
+    del<MainSessionChange>(`/exploration/main-sessions/${seq}${tq(task)}`),
+  rollbackMainSession: (task: string, seq: number, turn: number) =>
+    post<MainSessionChange>(`/exploration/main-sessions/${seq}/rollback${tq(task)}`, { turn }),
 
   // ---- traffic / audit / report / chat ----
   audit: (task?: string) => get<Audit>(`/audit${tq(task)}`),

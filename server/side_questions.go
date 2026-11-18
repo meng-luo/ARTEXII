@@ -703,7 +703,18 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 	}
 	agentKey := strings.TrimSpace(r.URL.Query().Get("agent"))
 	findingID, _ := strconv.ParseInt(r.URL.Query().Get("finding_id"), 10, 64)
-	snap, err := s.sideSnapshotForAgent(r.Context(), p, agentKey, findingID)
+	taskMain := p.TaskID > 0 && p.IntentID == 0
+	var snap *sidequestion.Snapshot
+	var err error
+	if !taskMain || r.Method == "GET" {
+		if taskMain {
+			s.side.commands.Lock()
+		}
+		snap, err = s.sideSnapshotForAgent(r.Context(), p, agentKey, findingID)
+		if taskMain {
+			s.side.commands.Unlock()
+		}
+	}
 	snapshotReason := ""
 	if err != nil {
 		var modelErr *sideTaskModelError
@@ -784,6 +795,20 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		}
 		writeJSON(w, 200, existing)
 		return
+	}
+	if taskMain {
+		// Resolve and admit under the same lock as session edits, so neither a
+		// saved checkpoint nor task-context fallback can restore removed text.
+		snap, err = s.sideSnapshotForAgent(r.Context(), p, agentKey, findingID)
+		if err != nil {
+			var modelErr *sideTaskModelError
+			if errors.As(err, &modelErr) {
+				writeErr(w, 409, err.Error())
+			} else {
+				writeErr(w, 500, err.Error())
+			}
+			return
+		}
 	}
 	if snap == nil {
 		writeErr(w, 409, sideMissingSnapshotMessage(p, agentKey))

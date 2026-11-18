@@ -22,9 +22,9 @@ function merge(old: SideExchange[], incoming: SideExchange[]) {
   return [...byID.values()].sort((a, b) => a.ordinal - b.ordinal);
 }
 
-export function useSideQuestions(parent: string | null) {
-  const [stateParent, setStateParent] = useState(parent);
-  const current = stateParent === parent;
+export function useSideQuestions(parent: string | null, revision = 0) {
+  const [identity, setIdentity] = useState({ parent, revision });
+  const current = identity.parent === parent && identity.revision === revision;
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<SideExchange[]>([]);
   const [snapshot, setSnapshot] = useState<SideHistory["snapshot"]>(null);
@@ -80,7 +80,7 @@ export function useSideQuestions(parent: string | null) {
 
   useEffect(() => {
     epoch.current++;
-    setStateParent(parent);
+    setIdentity({ parent, revision });
     setItems([]);
     setSnapshot(null);
     setSnapshotError("");
@@ -119,7 +119,7 @@ export function useSideQuestions(parent: string | null) {
     return () => {
       epoch.current++;
     };
-  }, [parent]);
+  }, [parent, revision]);
 
   useEffect(() => {
     if (!open || !parent) return;

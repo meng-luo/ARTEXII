@@ -1,5 +1,15 @@
 // Fixed conversation UI only. Model output and prompts are kept unchanged.
 export const chatUIMessages = {
+  "chatUI.deleteMain": ["删除会话", "Delete session"],
+  "chatUI.rollbackMain": ["回退上一轮", "Undo last turn"],
+  "chatUI.deleteMainConfirm": [
+    "删除「{{session}}」的聊天记录和模型上下文？此操作不可撤销，不会撤销工具操作或改动任务数据。",
+    "Delete the chat history and model context for “{{session}}”? This cannot be undone. Tool actions and task data are unaffected.",
+  ],
+  "chatUI.rollbackMainConfirm": [
+    "移除最近一条用户消息及该轮回复、工具记录和模型上下文？已经执行的工具操作不会撤销。",
+    "Remove the latest user message, its replies, tool history, and model context? Tool actions that already ran are not undone.",
+  ],
   "chatUI.preparing": ["正在准备上下文…", "Preparing context…"],
   "chatUI.summarizingHistory": ["正在整理早期旁路问答…", "Summarizing earlier side questions…"],
   "chatUI.compressingSnapshot": ["正在压缩旁路上下文副本…", "Compressing the context copy…"],
