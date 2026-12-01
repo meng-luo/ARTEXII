@@ -54,6 +54,9 @@ func (t keyRotationTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if req.Header.Get("x-api-key") != "" {
 		req.Header.Set("x-api-key", key)
 	}
+	if req.Header.Get("x-goog-api-key") != "" {
+		req.Header.Set("x-goog-api-key", key)
+	}
 	if req.Header.Get("Authorization") != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}

@@ -48,6 +48,7 @@ const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
+const mockWorkerDrainUntil = new Map<string, number>();
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
@@ -286,7 +287,33 @@ function mockTaskArchiveBlocker(taskID: string): string | undefined {
   )?.id;
 }
 
+function reconcileMockWorkers(task: Task): void {
+  const target = task.worker_count || D.settings.workers || 3;
+  const previousTarget = task.worker_target_count;
+  task.worker_target_count = target;
+  if (task.status !== "running" && task.status !== "paused") {
+    task.worker_actual_count = 0;
+    mockWorkerDrainUntil.delete(task.id);
+    return;
+  }
+  const actual = task.worker_actual_count ?? target;
+  if (actual <= target) {
+    task.worker_actual_count = target;
+    mockWorkerDrainUntil.delete(task.id);
+  } else {
+    // Demo loops drain independently of in_flight; retain them across polls briefly.
+    if (!mockWorkerDrainUntil.has(task.id) || previousTarget !== target) {
+      mockWorkerDrainUntil.set(task.id, Date.now() + 10_000);
+    }
+    if (Date.now() >= (mockWorkerDrainUntil.get(task.id) ?? 0)) {
+      task.worker_actual_count = target;
+      mockWorkerDrainUntil.delete(task.id);
+    }
+  }
+}
+
 function publicMockTask(task: Task): Task {
+  reconcileMockWorkers(task);
   const item = structuredClone(task);
   item.numeric_id = mockTaskAssetIDs.get(task.id);
   item.share_global_assets = task.share_global_assets ?? false;
@@ -513,16 +540,21 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
+  const fromTs = q.get("from") ? Date.parse(q.get("from") as string) : Number.NaN;
+  const toTs = q.get("to") ? Date.parse(q.get("to") as string) : Number.NaN;
+  if (Number.isFinite(fromTs)) list = list.filter((finding) => Date.parse(finding.ts) >= fromTs);
+  if (Number.isFinite(toTs)) list = list.filter((finding) => Date.parse(finding.ts) <= toTs);
   return list;
 }
 
 function mockFindingMatchesQuery(finding: (typeof mockFindings)[number], query: string | null): boolean {
   const needle = query?.trim().toLowerCase();
   if (!needle) return true;
-  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.report].some((value) =>
-    String(value ?? "")
-      .toLowerCase()
-      .includes(needle),
+  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.remark, finding.report].some(
+    (value) =>
+      String(value ?? "")
+        .toLowerCase()
+        .includes(needle),
   );
 }
 
@@ -1353,6 +1385,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       company_ids: companyIDs,
       share_global_assets: b.share_global_assets === true,
     };
+    reconcileMockWorkers(created);
     // Validate the attached preview schedule before mutating task state.
     const numericTaskID = nextMockTaskAssetID;
     if (b.schedule && typeof b.schedule === "object") {
@@ -1557,10 +1590,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const namePresent = has("name") && b.name !== null;
     const remarkPresent = has("remark") && b.remark !== null;
     const pinnedPresent = has("pinned") && b.pinned !== null;
-    const workerPresent = has("worker_count") && b.worker_count !== null;
-    const workerCount = workerPresent ? mockWorkerCount(b.worker_count) : task.worker_count;
-    if (!namePresent && !remarkPresent && !pinnedPresent && !workerPresent && !sharingPresent)
-      throw new Error("至少需要提供 name、pinned、remark、worker_count 或 share_global_assets");
+    const workerCountPresent = has("worker_count") && b.worker_count !== null;
+    const nextWorkerCount = workerCountPresent ? mockWorkerCount(b.worker_count) : task.worker_count;
+    if (!namePresent && !remarkPresent && !pinnedPresent && !sharingPresent && !workerCountPresent)
+      throw new Error("至少需要提供 name、pinned、remark、share_global_assets 或 worker_count");
     let nextName = task.name;
     let nextRemark = task.remark;
     let nextPinned = task.pinned;
@@ -1582,9 +1615,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     task.remark = nextRemark;
     task.pinned = nextPinned;
     task.pinned_at = nextPinnedAt;
-    task.worker_count = workerCount;
+    task.worker_count = nextWorkerCount;
     sortMockTasks();
-    return structuredClone(task);
+    return publicMockTask(task);
   }
   if (seg[0] === "tasks" && seg.length === 2 && m === "DELETE") {
     const id = seg[1];
@@ -2085,7 +2118,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/exploration/finding-case-suggestions" || (path === "/exploration/finding-case-review" && m === "GET"))
     return [];
   if (path === "/exploration/finding-case-review" && m === "POST")
-    throw new Error("演示模式不执行 Reporter 整理，请在已配置模型的实例中使用");
+    throw new Error("演示模式不执行 AI 自动合并，请在已配置模型的实例中使用");
   if (path === "/exploration/finding-cases" && m === "GET") {
     const list = filterAndSortFindings(mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope")), "all", {
       field: q.get("sort") === "severity" ? "severity" : "time",
@@ -2350,11 +2383,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
     const f = mockFindings.find((x) => x.id === seg[2]);
     if (!f) return {};
+    if (m === "DELETE") {
+      const idx = mockFindings.findIndex((x) => x.id === seg[2]);
+      if (idx >= 0) mockFindings.splice(idx, 1);
+      return { deleted: idx >= 0, id: Number(seg[2]) || 0 };
+    }
     if (m === "PATCH") {
       if (typeof b.status === "string") f.status = b.status as typeof f.status;
       if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
-      if (typeof b.name === "string") f.name = b.name;
-      if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
+      if (typeof b.name === "string") f.name = b.name.trim();
+      if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass.trim();
+      if (typeof b.summary === "string") f.summary = b.summary.trim();
+      if (typeof b.evidence === "string") f.evidence = b.evidence.trim() ? b.evidence : "";
+      if (typeof b.report === "string") f.report = b.report.trim() ? b.report : "";
+      if (b.remark !== undefined) f.remark = mockRemark(b.remark);
     }
     const contextTaskId = q.get("context_task");
     const contextTask = contextTaskId ? mockTasks.find((item) => item.id === contextTaskId) : undefined;
@@ -2372,6 +2414,41 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (path === "/exploration/findings") {
+    if (m === "DELETE") {
+      const scope = (typeof b.scope === "string" ? b.scope : q.get("scope"))?.trim() ?? "";
+      let targets: (typeof mockFindings)[number][] = [];
+      if (scope === "all") {
+        targets = [...mockFindings];
+      } else if (scope === "selected") {
+        const rawIds = Array.isArray(b.ids)
+          ? b.ids.map((v) => String(v))
+          : (q.get("ids") ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+        const idSet = new Set(rawIds);
+        targets = mockFindings.filter((f) => idSet.has(f.id));
+      } else if (scope === "filtered") {
+        const params = new URLSearchParams(q);
+        if (b.filters && typeof b.filters === "object") {
+          for (const [k, v] of Object.entries(b.filters as Record<string, unknown>)) {
+            if (typeof v === "string" && v) params.set(k, v);
+          }
+        }
+        targets = mockApplyAssetScope(mockFilterFindings(params), params.get("asset_scope"));
+      } else {
+        throw new Error(`bad scope: ${scope}`);
+      }
+      const targetSet = new Set(targets.map((f) => f.id));
+      let deleted = 0;
+      for (let i = mockFindings.length - 1; i >= 0; i--) {
+        if (targetSet.has(mockFindings[i].id)) {
+          mockFindings.splice(i, 1);
+          deleted++;
+        }
+      }
+      return { deleted };
+    }
     // finding_id=id：真后端用独立表行 id 作为状态/详情句柄,mock 里用自身 id 顶上。
     // report 仅详情接口返回,列表剥掉(与后端一致)。
     const withFid = (f: (typeof mockFindings)[number]) => ({
@@ -2532,6 +2609,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       next.workers = next.worker_pools.reduce((sum, pool) => sum + Number(pool.workers), 0);
     }
     Object.assign(D.settings, next);
+    for (const task of mockTasks) reconcileMockWorkers(task);
     return next;
   }
   if (path === "/settings/basic-auth" && m === "GET") return { enabled: false, username: "", password_set: false };
@@ -2539,6 +2617,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     throw Object.assign(new Error("演示模式不支持修改 HTTP Basic Auth，请在实际部署中配置"), {
       code: "demo_basic_auth_disabled",
     });
+  if (path === "/system/backup/status") return { pending: false, last_restore: null };
+  if (path === "/system/backup/restore")
+    throw Object.assign(new Error("演示模式不支持备份与恢复，请在实际部署中使用"), { code: "demo_backup_disabled" });
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/proxy/test")
     return {
@@ -2764,8 +2845,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
   if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
     return { ok: true, enabled: b.enabled ?? true };
-  if (path === "/intercept/pending" && m === "GET")
-    return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
+  if (path === "/intercept/pending/summary" && m === "GET") {
+    const taskId = q.get("task_id")?.trim() || "";
+    const pending = mockInterceptHistory.filter((r) => r.status === "pending" && (!taskId || r.task_id === taskId));
+    if (!taskId) return { count: pending.length };
+    const agentNames = [...new Set(pending.map((r) => r.agent_name).filter(Boolean))].sort();
+    return { count: pending.length, agent_names: agentNames };
+  }
+  if (path === "/intercept/pending" && m === "GET") {
+    const taskId = q.get("task_id")?.trim() || "";
+    return {
+      pending: mockInterceptHistory.filter((r) => r.status === "pending" && (!taskId || r.task_id === taskId)),
+    };
+  }
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {
     const id = Number(seg[2]);
     const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
@@ -2824,14 +2916,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           (search.startsWith("#") ? row.id === Number(search.slice(1)) : haystack.includes(search.toLowerCase())))
       );
     });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource && !search && !from && !to)
-      return { items: filtered, total: filtered.length };
+    if (!q.has("page") && !q.has("size") && !status && !decisionSource && !search && !from && !to) {
+      const capped = filtered.slice(0, 200);
+      return { items: capped, total: capped.length };
+    }
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;
     return {
       items: filtered.slice(offset, offset + size),
       total: filtered.length,
+      has_more: offset + size < filtered.length,
       page,
       page_size: size,
     };

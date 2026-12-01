@@ -11,7 +11,7 @@ import (
 )
 
 func TestProviderRotatesKeysAcrossAllFormatsAndModes(t *testing.T) {
-	for _, format := range []string{"openai", "openai-responses", "anthropic"} {
+	for _, format := range []string{"openai", "openai-responses", "anthropic", "gemini"} {
 		for _, streaming := range []bool{false, true} {
 			mode := "complete"
 			if streaming {
@@ -21,8 +21,11 @@ func TestProviderRotatesKeysAcrossAllFormatsAndModes(t *testing.T) {
 				var headers []string
 				client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-					if format == "anthropic" {
+					switch format {
+					case "anthropic":
 						key = r.Header.Get("x-api-key")
+					case "gemini":
+						key = r.Header.Get("x-goog-api-key")
 					}
 					headers = append(headers, key)
 					return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"test"}}`))}, nil
